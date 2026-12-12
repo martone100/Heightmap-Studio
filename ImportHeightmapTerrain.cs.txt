@@ -1,0 +1,134 @@
+// Copia este archivo en Assets/Editor bajo el nombre ImportHeightmapTerrain.cs.
+using System;
+using System.IO;
+using System.Collections.Generic;
+using UnityEditor;
+using UnityEngine;
+
+public static class ImportHeightmapTerrain
+{
+    [Serializable] private class Files { public string RAW16; public string Validity; }
+    [Serializable] private class Tile { public int row, column; public float[] position; public Files files; }
+    [Serializable] private class World
+    {
+        public int resolution;
+        public float sector_width, sector_depth, vertical_range;
+        public string byte_order;
+        public bool flip_y;
+        public Tile[] tiles;
+    }
+
+    [MenuItem("Tools/Heightmap Studio/Importar terrenos")]
+    public static void Import()
+    {
+        string json = EditorUtility.OpenFilePanel("Metadatos de Heightmap Studio", "", "json");
+        if (string.IsNullOrEmpty(json)) return;
+        ImportFromManifest(json);
+    }
+
+    public static GameObject ImportFromManifest(string json)
+    {
+        var world = JsonUtility.FromJson<World>(File.ReadAllText(json));
+        if (world == null || world.tiles == null || world.resolution < 33 || world.sector_width <= 0 || world.sector_depth <= 0)
+            throw new InvalidDataException("Comprueba las dimensiones y la escala horizontal del manifiesto.");
+        string root = Directory.GetParent(Path.GetDirectoryName(json)).FullName;
+        int n = world.resolution;
+        foreach (var tile in world.tiles)
+        {
+            if (tile.files == null || string.IsNullOrEmpty(tile.files.RAW16) || tile.position.Length != 3)
+                throw new InvalidDataException("Metadatos incompletos.");
+            var file = new FileInfo(Path.Combine(root, tile.files.RAW16));
+            if (!file.Exists || file.Length != 2L * n * n) throw new InvalidDataException(file.FullName);
+        }
+        string folderName = "HeightmapTerrain_" + Guid.NewGuid().ToString("N").Substring(0, 10);
+        string folder = "Assets/" + folderName;
+        AssetDatabase.CreateFolder("Assets", folderName);
+        var group = new GameObject(folderName);
+        var terrains = new Dictionary<Vector2Int, Terrain>();
+        try
+        {
+            foreach (var tile in world.tiles)
+            {
+                var data = new TerrainData { heightmapResolution = n, size = new Vector3(world.sector_width, world.vertical_range, world.sector_depth) };
+                string name = "Terrain_" + tile.row + "_" + tile.column;
+                AssetDatabase.CreateAsset(data, folder + "/" + name + ".asset");
+                using (var stream = File.OpenRead(Path.Combine(root, tile.files.RAW16)))
+                using (var reader = new BinaryReader(stream))
+                {
+                    for (int y = 0; y < n; y += 64)
+                    {
+                        int rows = Math.Min(64, n-y);
+                        var values = new float[rows,n];
+                        for (int i = 0; i < rows; ++i)
+                            for (int x = 0; x < n; ++x)
+                            {
+                                int a = reader.ReadByte(), b = reader.ReadByte();
+                                int v = world.byte_order == "Little" ? a | (b << 8) : (a << 8) | b;
+                                values[world.flip_y ? i : rows-1-i,x] = v / 65535f;
+                            }
+                        data.SetHeightsDelayLOD(0, world.flip_y ? y : n-y-rows, values);
+                    }
+                }
+                data.SyncHeightmap();
+                ApplyValidity(data, root, tile.files.Validity, world.flip_y);
+                var go = Terrain.CreateTerrainGameObject(data);
+                go.name = name;
+                go.transform.SetParent(group.transform, false);
+                go.transform.position = new Vector3(tile.position[0], tile.position[1], tile.position[2]);
+                var terrain = go.GetComponent<Terrain>();
+                terrain.groupingID = group.GetInstanceID();
+                terrains.Add(new Vector2Int(tile.column,tile.row), terrain);
+            }
+            foreach (var pair in terrains)
+            {
+                var k = pair.Key;
+                terrains.TryGetValue(k + Vector2Int.left, out var left);
+                terrains.TryGetValue(k + Vector2Int.down, out var north);
+                terrains.TryGetValue(k + Vector2Int.right, out var right);
+                terrains.TryGetValue(k + Vector2Int.up, out var south);
+                pair.Value.SetNeighbors(left, north, right, south);
+                pair.Value.Flush();
+            }
+            AssetDatabase.SaveAssets();
+            Undo.RegisterCreatedObjectUndo(group,"Importar terrenos");
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(group.scene);
+            Selection.activeGameObject = group;
+            return group;
+        }
+        catch
+        {
+            UnityEngine.Object.DestroyImmediate(group);
+            AssetDatabase.DeleteAsset(folder);
+            throw;
+        }
+    }
+
+    static void ApplyValidity(TerrainData data, string root, string file, bool flip)
+    {
+        if (string.IsNullOrEmpty(file)) return;
+        var image = new Texture2D(2, 2, TextureFormat.RGBA32, false, true);
+        try
+        {
+            if (!ImageConversion.LoadImage(image, File.ReadAllBytes(Path.Combine(root, file))))
+                throw new InvalidDataException("Máscara de validez ilegible.");
+            int n = data.heightmapResolution;
+            if (image.width != n || image.height != n) throw new InvalidDataException("Dimensiones de máscara incorrectas.");
+            var pixels = image.GetPixels32();
+            for (int z = 0; z < n-1; z += 64)
+            {
+                int rows = Math.Min(64, n-1-z);
+                var holes = new bool[rows, n-1];
+                for (int j = 0; j < rows; ++j)
+                {
+                    int lower = flip ? n-1-(z+j) : z+j;
+                    int upper = flip ? lower-1 : lower+1;
+                    for (int x = 0; x < n-1; ++x)
+                        holes[j,x] = pixels[lower*n+x].r > 0 && pixels[lower*n+x+1].r > 0
+                            && pixels[upper*n+x].r > 0 && pixels[upper*n+x+1].r > 0;
+                }
+                data.SetHoles(0, z, holes);
+            }
+        }
+        finally { UnityEngine.Object.DestroyImmediate(image); }
+    }
+}

@@ -1,0 +1,14 @@
+.venv/
+.wheels/
+.build/
+*.spec
+__pycache__/
+*.pyc
+
+Windows_Builds/
+*.ehmap
+.eh-export.json
+Heightmap_Export/
+Etherwald_Export/
+*.r16
+*.raw
